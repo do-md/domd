@@ -1071,15 +1071,95 @@ pub struct OpenOutcome {
 
 // ── CLI install ───────────────────────────────────────────────────────────────
 
-/// VSCode-style "Install Shell Command in PATH". Resolves the bundled
-/// `domd-cli` next to the main executable and symlinks it into
-/// `/usr/local/bin/domd-cli`, overwriting any existing entry there. Falls
-/// back to an admin-prompted `osascript` invocation when the target dir
-/// isn't writable. Idempotent: re-clicking when already linked to the
-/// current bundle is a quiet no-op.
+/// Where "Install Shell Command" links `domd-cli`.
+#[cfg(target_os = "macos")]
+const CLI_LINK: &str = "/usr/local/bin/domd-cli";
+
+/// Homebrew prefixes: Apple Silicon, then Intel. The `domd` cask's `binary`
+/// stanza links `<prefix>/bin/domd-cli` to the app's `domd-cli` — on Intel
+/// that is `CLI_LINK` itself.
+#[cfg(target_os = "macos")]
+const HOMEBREW_PREFIXES: [&str; 2] = ["/opt/homebrew", "/usr/local"];
+
+/// What "Install Shell Command" should do, given the links already there.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq)]
+enum CliInstallPlan {
+    /// `link` already resolves to this bundle's `domd-cli`.
+    AlreadyLinked { link: std::path::PathBuf, by_homebrew: bool },
+    /// The Homebrew cask owns `link`, a working `domd-cli` of another copy
+    /// of DOMD — leave it to Homebrew.
+    HomebrewManaged { link: std::path::PathBuf },
+    /// (Re)create our link.
+    Link,
+}
+
+/// `link` is a symlink in `<prefix>/bin` and the `domd` cask is installed in
+/// that prefix — the link is the cask's: `brew uninstall` removes it and
+/// `brew upgrade` re-creates it, whatever it points to by then.
+#[cfg(any(target_os = "macos", test))]
+fn homebrew_owns(link: &std::path::Path) -> bool {
+    let is_symlink = std::fs::symlink_metadata(link)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    is_symlink
+        && link
+            .parent()
+            .and_then(|bin| bin.parent())
+            .is_some_and(|prefix| prefix.join("Caskroom").join("domd").is_dir())
+}
+
+/// Decides what installing `cli` at `target` should do when Homebrew may have
+/// linked it too. `homebrew_bins` are the `<prefix>/bin` dirs the cask can
+/// link into (`target`'s dir among them on Intel).
+///
+/// - A link already resolving to `cli` — ours from an earlier click, or the
+///   cask's in either prefix — means there is nothing to do. Paths are
+///   compared canonicalized, not as raw link text.
+/// - A working link the cask owns is never replaced, even when it points at
+///   another copy of DOMD: `domd-cli` drives whichever DOMD is running (over
+///   ~/.domd/cli.sock, launching it by bundle id), so it already works, and
+///   taking over a link Homebrew manages would leave `brew uninstall` /
+///   `brew upgrade` deleting or rewriting ours. A dangling one is replaced.
+#[cfg(any(target_os = "macos", test))]
+fn plan_cli_install(
+    cli: &std::path::Path,
+    target: &std::path::Path,
+    homebrew_bins: &[&std::path::Path],
+) -> CliInstallPlan {
+    let cli_real = std::fs::canonicalize(cli).unwrap_or_else(|_| cli.to_path_buf());
+
+    // Every place a domd-cli link of ours or the cask's can live, ours first.
+    let mut links = vec![target.to_path_buf()];
+    links.extend(
+        homebrew_bins
+            .iter()
+            .map(|bin| bin.join("domd-cli"))
+            .filter(|link| link != target),
+    );
+
+    for link in &links {
+        if std::fs::canonicalize(link).is_ok_and(|real| real == cli_real) {
+            return CliInstallPlan::AlreadyLinked {
+                by_homebrew: homebrew_owns(link),
+                link: link.clone(),
+            };
+        }
+    }
+    // `exists()` follows the link, so a dangling one doesn't count.
+    if let Some(link) = links.iter().find(|link| homebrew_owns(link) && link.exists()) {
+        return CliInstallPlan::HomebrewManaged { link: link.clone() };
+    }
+    CliInstallPlan::Link
+}
+
+/// VSCode-style "Install Shell Command in PATH": symlinks the bundled
+/// `domd-cli` (next to the main executable) into `/usr/local/bin`, sharing
+/// the job with the Homebrew cask as `plan_cli_install` describes. Creates
+/// the link unprivileged first, then through an admin-prompted `osascript`.
 #[cfg(target_os = "macos")]
 fn install_cli_to_path() {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     let exe = match std::env::current_exe() {
@@ -1098,19 +1178,39 @@ fn install_cli_to_path() {
         return;
     }
 
-    let target = PathBuf::from("/usr/local/bin/domd-cli");
+    let target = PathBuf::from(CLI_LINK);
     let cli_str = cli_path.to_string_lossy().to_string();
     let target_str = target.to_string_lossy().to_string();
 
-    // Already linked to the current bundle? Nothing to do.
-    if let Ok(existing) = std::fs::read_link(&target) {
-        if existing == cli_path {
+    let homebrew_bins: Vec<PathBuf> = HOMEBREW_PREFIXES
+        .iter()
+        .map(|prefix| Path::new(prefix).join("bin"))
+        .collect();
+    let homebrew_bins: Vec<&Path> = homebrew_bins.iter().map(PathBuf::as_path).collect();
+    match plan_cli_install(&cli_path, &target, &homebrew_bins) {
+        CliInstallPlan::AlreadyLinked { link, by_homebrew } => {
+            let by = if by_homebrew { " (installed by Homebrew)" } else { "" };
             notify_user(
                 "Already up to date",
-                &format!("{} already points to this DOMD.", target_str),
+                &format!("{} already points to this DOMD{}.", link.display(), by),
             );
             return;
         }
+        CliInstallPlan::HomebrewManaged { link } => {
+            let points_to = std::fs::read_link(&link)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            notify_user(
+                "Installed by Homebrew",
+                &format!(
+                    "{} → {} belongs to the Homebrew cask domd, which keeps it up to date and removes it on uninstall.",
+                    link.display(),
+                    points_to
+                ),
+            );
+            return;
+        }
+        CliInstallPlan::Link => {}
     }
 
     // Try unprivileged first — works on dev machines where /usr/local/bin
@@ -1146,6 +1246,141 @@ fn install_cli_to_path() {
                 "Could not create symlink in /usr/local/bin.",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_install_tests {
+    use super::{plan_cli_install, CliInstallPlan};
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    /// A scratch tree: an app bundle's domd-cli, another copy of DOMD, and
+    /// two Homebrew-style prefixes. `intel` is also where our own link goes.
+    struct Fixture {
+        root: PathBuf,
+        cli: PathBuf,
+        other_cli: PathBuf,
+        silicon: PathBuf,
+        intel: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("domd-cli-install-{}-{}", name, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let macos = |app: &str| root.join(app).join("DOMD.app/Contents/MacOS");
+            for dir in [macos("Applications"), macos("Downloads")] {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("domd-cli"), b"").unwrap();
+            }
+            let silicon = root.join("opt/homebrew");
+            let intel = root.join("usr/local");
+            for prefix in [&silicon, &intel] {
+                std::fs::create_dir_all(prefix.join("bin")).unwrap();
+            }
+            Fixture {
+                cli: macos("Applications").join("domd-cli"),
+                other_cli: macos("Downloads").join("domd-cli"),
+                root,
+                silicon,
+                intel,
+            }
+        }
+
+        fn target(&self) -> PathBuf {
+            self.intel.join("bin/domd-cli")
+        }
+
+        fn cask_installed_in(&self, prefix: &Path) {
+            std::fs::create_dir_all(prefix.join("Caskroom/domd/0.11.0")).unwrap();
+        }
+
+        fn plan(&self) -> CliInstallPlan {
+            let bins = [self.silicon.join("bin"), self.intel.join("bin")];
+            let bins: Vec<&Path> = bins.iter().map(PathBuf::as_path).collect();
+            plan_cli_install(&self.cli, &self.target(), &bins)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn links_when_nothing_is_there() {
+        let f = Fixture::new("empty");
+        assert_eq!(f.plan(), CliInstallPlan::Link);
+    }
+
+    #[test]
+    fn our_own_earlier_link_is_up_to_date() {
+        let f = Fixture::new("own");
+        symlink(&f.cli, f.target()).unwrap();
+        assert_eq!(
+            f.plan(),
+            CliInstallPlan::AlreadyLinked { link: f.target(), by_homebrew: false }
+        );
+    }
+
+    #[test]
+    fn link_to_the_same_binary_matches_through_a_symlinked_path() {
+        // The link text differs from the bundle path, the file is the same.
+        let f = Fixture::new("alias");
+        let alias = f.root.join("Apps");
+        symlink(f.root.join("Applications"), &alias).unwrap();
+        symlink(alias.join("DOMD.app/Contents/MacOS/domd-cli"), f.target()).unwrap();
+        assert_eq!(
+            f.plan(),
+            CliInstallPlan::AlreadyLinked { link: f.target(), by_homebrew: false }
+        );
+    }
+
+    #[test]
+    fn intel_cask_link_to_this_app_is_up_to_date() {
+        let f = Fixture::new("intel-same");
+        f.cask_installed_in(&f.intel);
+        symlink(&f.cli, f.target()).unwrap();
+        assert_eq!(
+            f.plan(),
+            CliInstallPlan::AlreadyLinked { link: f.target(), by_homebrew: true }
+        );
+    }
+
+    #[test]
+    fn apple_silicon_cask_link_makes_ours_unnecessary() {
+        let f = Fixture::new("silicon-same");
+        f.cask_installed_in(&f.silicon);
+        let link = f.silicon.join("bin/domd-cli");
+        symlink(&f.cli, &link).unwrap();
+        assert_eq!(f.plan(), CliInstallPlan::AlreadyLinked { link, by_homebrew: true });
+    }
+
+    #[test]
+    fn intel_cask_link_to_another_copy_is_left_to_homebrew() {
+        let f = Fixture::new("intel-other");
+        f.cask_installed_in(&f.intel);
+        symlink(&f.other_cli, f.target()).unwrap();
+        assert_eq!(f.plan(), CliInstallPlan::HomebrewManaged { link: f.target() });
+    }
+
+    #[test]
+    fn dangling_cask_link_is_replaced() {
+        let f = Fixture::new("intel-dangling");
+        f.cask_installed_in(&f.intel);
+        symlink(f.root.join("gone/domd-cli"), f.target()).unwrap();
+        assert_eq!(f.plan(), CliInstallPlan::Link);
+    }
+
+    #[test]
+    fn link_to_another_copy_without_the_cask_is_replaced() {
+        // No Caskroom/domd: the link is ours from another copy of DOMD.
+        let f = Fixture::new("other-ours");
+        symlink(&f.other_cli, f.target()).unwrap();
+        assert_eq!(f.plan(), CliInstallPlan::Link);
     }
 }
 

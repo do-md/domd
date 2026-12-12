@@ -1,0 +1,145 @@
+# Bumps DOMD's Homebrew cask (Casks/domd.rb in do-md/homebrew-tap) to the release that
+# was just published.
+#
+# scripts/release.sh builds, signs and notarizes the DMGs locally and publishes them with
+# `gh release create`, using the maintainer's own token — that is what fires
+# `release: published` (a release created with GITHUB_TOKEN would not). This workflow
+# downloads those exact DMGs from the release, hashes them, and re-renders the whole cask
+# with scripts/render-cask.sh. The tap holds a generated file only: never hand-edit
+# Casks/domd.rb, change the template in scripts/render-cask.sh.
+#
+# A `release` event runs the workflow file from the tagged commit, so a release tagged
+# before this file existed has to be backfilled by hand:
+#   gh workflow run homebrew-cask.yml -f tag=vX.Y.Z
+#
+# Only the latest release is ever published to the cask: livecheck (strategy
+# :github_latest), the Tauri updater and the README download links all read
+# releases/latest, which must always be the newest app release.
+#
+# Needs the HOMEBREW_TAP_TOKEN secret: a fine-grained PAT with Contents read/write on
+# do-md/homebrew-tap only. The tap is shared with HomeKB, whose engine-release workflow
+# generates Formula/homekb.rb; this workflow writes Casks/domd.rb and nothing else.
+
+name: homebrew-cask
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish to the cask (vX.Y.Z, must be the latest release)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Runs one at a time, so two bumps never race each other on the tap.
+concurrency:
+  group: homebrew-cask
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    # `published` also fires for prereleases, which never reach the cask.
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+    steps:
+      # v7.0.1, pinned to the commit SHA: a later step holds a token that can push to the
+      # tap, so a re-pointed upstream tag must not be able to swap code into this job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: scripts/render-cask.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Check the release
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag must be vX.Y.Z, got \"$TAG\""
+            exit 1
+          fi
+          # releases/latest excludes drafts and prereleases, so this also keeps those out
+          # and refuses to move the cask back to an older release. Retried briefly in
+          # case the event arrives before releases/latest has moved.
+          for attempt in 1 2 3; do
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" -q .tag_name)
+            [ "$latest" = "$TAG" ] && exit 0
+            echo "releases/latest is $latest, not $TAG (attempt $attempt)"
+            sleep 10
+          done
+          echo "::error::$TAG is not the latest release (releases/latest is $latest). The cask only follows releases/latest."
+          exit 1
+
+      - name: Hash the DMGs
+        id: sha
+        run: |
+          mkdir dist
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dist \
+            -p DOMD_aarch64.dmg -p DOMD_x86_64.dmg
+          assets=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets)
+          for arch in aarch64 x86_64; do
+            dmg="DOMD_${arch}.dmg"
+            if [ ! -f "dist/$dmg" ]; then
+              echo "::error::Release $TAG has no $dmg asset"
+              exit 1
+            fi
+            sha=$(sha256sum "dist/$dmg" | cut -d' ' -f1)
+            # Cross-check against the digest GitHub recorded at upload, when it has one.
+            digest=$(jq -r --arg n "$dmg" '.assets[] | select(.name == $n) | .digest // empty' <<< "$assets")
+            if [ -n "$digest" ] && [ "$digest" != "sha256:$sha" ]; then
+              echo "::error::$dmg downloaded as sha256:$sha but the release records $digest"
+              exit 1
+            fi
+            echo "$arch=$sha" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Render the cask
+        run: |
+          scripts/render-cask.sh "${TAG#v}" \
+            "${{ steps.sha.outputs.aarch64 }}" "${{ steps.sha.outputs.x86_64 }}" > domd.rb
+          cat domd.rb
+
+      - name: Push to do-md/homebrew-tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::The HOMEBREW_TAP_TOKEN secret is not set. It must be a fine-grained PAT with Contents read/write on do-md/homebrew-tap. Set it, then re-run: gh workflow run homebrew-cask.yml -f tag=$TAG"
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/do-md/homebrew-tap.git" tap
+          mkdir -p tap/Casks
+          cp domd.rb tap/Casks/domd.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/domd.rb
+          if git diff --cached --quiet; then
+            echo "Cask unchanged, skipping push"
+            exit 0
+          fi
+          git commit -m "domd ${TAG#v}"
+          # HomeKB's pipeline pushes to the same branch. It never touches Casks/, so a push
+          # rejected for being behind only needs a rebase onto its commit; any other failure
+          # (such as a token without write access) stops here.
+          for attempt in 1 2 3 4 5; do
+            if out=$(git push origin HEAD:main 2>&1); then
+              echo "$out"
+              exit 0
+            fi
+            echo "$out"
+            if ! grep -qE 'fetch first|non-fast-forward|\[rejected\]' <<< "$out"; then
+              echo "::error::Pushing to do-md/homebrew-tap failed. Check that HOMEBREW_TAP_TOKEN has Contents read/write on do-md/homebrew-tap."
+              exit 1
+            fi
+            echo "Tap moved on (attempt $attempt), rebasing and retrying..."
+            sleep $((attempt * 5))
+            git pull --rebase origin main
+          done
+          echo "::error::Push to do-md/homebrew-tap still rejected after 5 attempts"
+          exit 1

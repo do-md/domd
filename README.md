@@ -18,6 +18,8 @@ Built for fast human editing, huge Markdown files, live synchronization, and str
 
 Download for Mac: [Apple Silicon](https://github.com/do-md/domd/releases/latest/download/DOMD_aarch64.dmg) · [Intel](https://github.com/do-md/domd/releases/latest/download/DOMD_x86_64.dmg)
 
+Or with [Homebrew](https://brew.sh): `brew install --cask do-md/tap/domd` — also puts `domd-cli` on your PATH.
+
 <sub>English · [简体中文](./README.zh-CN.md) · [日本語](./README.ja.md)</sub>
 
 ---

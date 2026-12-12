@@ -10,6 +10,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 支持用 Homebrew 安装：`brew install --cask do-md/tap/domd` 会安装应用，并把 `domd-cli` 加进 PATH。cask 随每次发版更新，应用照旧自行更新。**文件 → 安装 'domd-cli' 命令到 PATH** 能识别 Homebrew 建的 `domd-cli` 链接，不再覆盖它。
+
 ## [0.11.0] - 2026-11-07
 
 内核：`@do-md/core-react` 0.13.1、0.14.0、0.15.0。

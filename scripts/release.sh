@@ -24,6 +24,14 @@
 # No version in the names — matches README's releases/latest/download/...
 # permalink so the link stays valid across releases.
 #
+# Contract: the asset names and "releases/latest is always the newest app
+# release" are relied on by three consumers — the README download links, the
+# Tauri updater (releases/latest/download/latest.json) and the Homebrew cask
+# (scripts/render-cask.sh builds its url from the tag and DMG names; its
+# livecheck reads releases/latest; .github/workflows/homebrew-cask.yml runs on
+# the release this script publishes). Don't rename the assets, and never mark
+# another kind of release in this repo (a kernel one, say) as latest.
+#
 # Recovery: a failure after the version is written and before the release
 # commit restores the version files, Cargo.lock and the CHANGELOG by itself,
 # so the release can simply be run again.

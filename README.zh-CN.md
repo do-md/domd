@@ -18,6 +18,8 @@
 
 下载 macOS 版本：[Apple Silicon](https://github.com/do-md/domd/releases/latest/download/DOMD_aarch64.dmg) · [Intel](https://github.com/do-md/domd/releases/latest/download/DOMD_x86_64.dmg)
 
+或用 [Homebrew](https://brew.sh) 安装：`brew install --cask do-md/tap/domd`，会同时把 `domd-cli` 加进 PATH。
+
 <sub>[English](./README.md) · 简体中文 · [日本語](./README.ja.md)</sub>
 
 ---

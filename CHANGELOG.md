@@ -10,6 +10,10 @@ All notable changes to DOMD are documented in this file, newest first. The forma
 
 ## [Unreleased]
 
+### Added
+
+- Install with Homebrew: `brew install --cask do-md/tap/domd` installs the app and puts `domd-cli` on your PATH. The cask follows every release, and the app still updates itself. **File → Install 'domd-cli' Command in PATH** recognizes the `domd-cli` link Homebrew created and no longer replaces it.
+
 ## [0.11.0] - 2026-11-07
 
 Kernel: `@do-md/core-react` 0.13.1, 0.14.0, 0.15.0.

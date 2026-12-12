@@ -18,6 +18,8 @@
 
 macOS 版をダウンロード：[Apple Silicon](https://github.com/do-md/domd/releases/latest/download/DOMD_aarch64.dmg) · [Intel](https://github.com/do-md/domd/releases/latest/download/DOMD_x86_64.dmg)
 
+[Homebrew](https://brew.sh) でもインストールできます：`brew install --cask do-md/tap/domd`（`domd-cli` も PATH に追加されます）
+
 <sub>[English](./README.md) · [简体中文](./README.zh-CN.md) · 日本語</sub>
 
 ---
